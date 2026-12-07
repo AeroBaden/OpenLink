@@ -1,5 +1,6 @@
 import { registerPlugin, Capacitor } from '@capacitor/core';
 import type { PhoneNotification } from '../../../shared/protocol';
+import { fromBase64, toBase64 } from './b64';
 
 /**
  * Bridge to the native Android plugin (`OpenLinkPlugin.java`).
@@ -89,19 +90,7 @@ export async function signIdentity(value: string, reason?: string, biometric = f
   return toBase64(rawToDer(new Uint8Array(raw)));
 }
 
-export function toBase64(buffer: ArrayBuffer | Uint8Array): string {
-  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary);
-}
-
-export function fromBase64(value: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(value);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-  return out;
-}
+export { fromBase64, toBase64 };
 
 /** WebCrypto emits r||s; Android and Node expect DER. */
 export function rawToDer(raw: Uint8Array): Uint8Array {

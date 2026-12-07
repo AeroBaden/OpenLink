@@ -73,22 +73,34 @@ export class UnlockService {
   }
 
   private elevatedCache: boolean | null = null;
+  private elevatedProbe: Promise<boolean> | null = null;
 
+  /**
+   * `status()` is synchronous and runs on every renderer IPC call, so it must
+   * never wait for a process. `net session` only succeeds with an elevated
+   * token; the answer is probed once in the background and cached.
+   */
   get elevated(): boolean {
-    if (this.elevatedCache !== null) return this.elevatedCache;
+    if (this.elevatedCache === null) void this.probeElevation();
+    return this.elevatedCache === true;
+  }
+
+  probeElevation(): Promise<boolean> {
+    if (this.elevatedCache !== null) return Promise.resolve(this.elevatedCache);
+    if (this.elevatedProbe) return this.elevatedProbe;
     if (process.platform !== 'win32') {
       this.elevatedCache = false;
-      return false;
+      return Promise.resolve(false);
     }
-    // `net session` only succeeds from an elevated token.
-    try {
-      const { spawnSync } = require('node:child_process') as typeof import('node:child_process');
-      const res = spawnSync('net', ['session'], { windowsHide: true, timeout: 5_000 });
-      this.elevatedCache = res.status === 0;
-    } catch {
-      this.elevatedCache = false;
-    }
-    return this.elevatedCache;
+    this.elevatedProbe = exec('net', ['session'], 4_000).then(
+      () => true,
+      () => false,
+    ).then((value) => {
+      this.elevatedCache = value;
+      this.elevatedProbe = null;
+      return value;
+    });
+    return this.elevatedProbe;
   }
 
   /** Write the machine-scope DPAPI blob + register the SYSTEM task. */

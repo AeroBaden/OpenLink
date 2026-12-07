@@ -219,6 +219,7 @@ export class LinkClient {
           socket.onmessage = (event) => void this.onFrame(String(event.data));
           socket.onerror = null;
           this.ws = socket;
+          this.attempt = 0;
           socket.onclose = () => {
             if (this.ws !== socket) return;
             this.sealer = null;
@@ -233,6 +234,16 @@ export class LinkClient {
   }
 
   private async onFrame(raw: string): Promise<void> {
+    // A single malformed or undecryptable frame must not surface as an
+    // unhandled rejection (the UI would keep waiting for a state change).
+    try {
+      await this.handleFrame(raw);
+    } catch (err) {
+      console.warn('[openlink] frame failed', err);
+    }
+  }
+
+  private async handleFrame(raw: string): Promise<void> {
     let frame: PlainFrame & { t: string };
     try {
       frame = JSON.parse(raw);
@@ -283,15 +294,20 @@ export class LinkClient {
       case 'pair.reject': {
         const reason = (frame as { reason?: string }).reason ?? 'code';
         this.pendingTicket = null;
+        this.disconnect();
         this.setState('error');
         this.emit('error', `pair.reject:${reason}`);
-        this.disconnect();
         break;
       }
       case 'auth.ok': {
-        if (!this.credentials) return;
-        const key = await deriveSessionKey(this.ephemeral!.privateKey, this.serverPub, this.credentials.pairSecret);
+        if (!this.credentials || !this.ephemeral) {
+          this.setState('error');
+          this.emit('error', 'auth.reject');
+          break;
+        }
+        const key = await deriveSessionKey(this.ephemeral.privateKey, this.serverPub, this.credentials.pairSecret);
         this.sealer = new Sealer(key);
+        this.attempt = 0;
         this.setState('online');
         this.requestInitialState();
         break;
@@ -307,8 +323,11 @@ export class LinkClient {
           this.emit('message', message);
           if (message.t === 'status') this.emit('status', message.status);
         } catch {
+          // Wrong or stale session key: drop it and re-authenticate instead of
+          // sitting on a socket that can never decrypt anything.
           this.sealer = null;
           this.setState('offline');
+          this.scheduleReconnect();
         }
         break;
       }

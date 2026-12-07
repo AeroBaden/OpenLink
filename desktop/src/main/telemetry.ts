@@ -160,7 +160,8 @@ function clamp(v: number | null, min = 0, max = 100): number | null {
 
 export interface TelemetrySourceHooks {
   volume: () => Promise<{ volume: number | null; muted: boolean | null }>;
-  agentScriptPath: () => string;
+  /** One-shot WMI reader (`openlink-lhm.ps1`), not the interactive agent. */
+  lhmScriptPath: () => string;
 }
 
 type GraphicsData = Awaited<ReturnType<typeof si.graphics>>;
@@ -201,7 +202,7 @@ export class TelemetryEngine {
 
   start(onSample: (t: Telemetry) => void): void {
     this.stop();
-    lhm.setScriptPath(this.hooks.agentScriptPath());
+    lhm.setScriptPath(this.hooks.lhmScriptPath());
     void this.initialise();
     this.timer = setInterval(() => {
       if (this.busy) return;

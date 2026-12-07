@@ -66,6 +66,8 @@ interface Connection {
   wantsTelemetry: boolean;
   wantsMedia: boolean;
   alive: boolean;
+  /** Closes sockets that never complete a handshake (abandoned race losers). */
+  idleTimer: NodeJS.Timeout | null;
 }
 
 const MIME: Record<string, string> = {
@@ -98,6 +100,8 @@ export class LinkServer {
   private httpServer: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   private connection: Connection | null = null;
+  /** Every open socket, including the unauthenticated ones. */
+  private readonly sockets = new Set<Connection>();
   private heartbeat: NodeJS.Timeout | null = null;
   private authFailures = 0;
   private boundPort = 0;
@@ -236,7 +240,16 @@ export class LinkServer {
   async stop(): Promise<void> {
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = null;
-    this.connection?.ws.close(1001, 'host shutting down');
+    for (const conn of this.sockets) {
+      if (conn.idleTimer) clearTimeout(conn.idleTimer);
+      conn.idleTimer = null;
+      try {
+        conn.ws.close(1001, 'host shutting down');
+      } catch {
+        /* already gone */
+      }
+    }
+    this.sockets.clear();
     this.connection = null;
     await new Promise<void>((resolve) => {
       if (!this.httpServer) return resolve();
@@ -322,10 +335,9 @@ export class LinkServer {
   private onConnection(ws: WebSocket & { isAlive?: boolean }, req: http.IncomingMessage): void {
     const remote = req.socket.remoteAddress ?? '';
     const transport: Transport = /^(::ffff:)?127\.0\.0\.1$|^::1$/.test(remote) ? 'usb' : 'wifi';
-    if (this.connection) {
-      // One phone at a time keeps the trust model simple.
-      this.connection.ws.close(4000, 'replaced by a new connection');
-    }
+    // The phone dials every candidate address at once and keeps the fastest
+    // answer, so several sockets show up here for one session. None of them may
+    // evict a working link: a socket only takes over once it has authenticated.
     const serverKey = createEphemeralKey();
     const conn: Connection = {
       ws,
@@ -339,8 +351,20 @@ export class LinkServer {
       wantsTelemetry: true,
       wantsMedia: true,
       alive: true,
+      idleTimer: null,
     };
-    this.connection = conn;
+    this.sockets.add(conn);
+    // An abandoned race loser would otherwise sit here forever.
+    conn.idleTimer = setTimeout(() => {
+      if (!conn.sealed) {
+        try {
+          ws.close(4008, 'no handshake');
+        } catch {
+          /* already closed */
+        }
+      }
+    }, 15_000);
+    if (!this.connection) this.connection = conn;
     ws.isAlive = true;
     ws.on('pong', () => {
       ws.isAlive = true;
@@ -363,6 +387,9 @@ export class LinkServer {
 
     ws.on('message', (data) => this.onFrame(conn, data.toString()));
     ws.on('close', () => {
+      if (conn.idleTimer) clearTimeout(conn.idleTimer);
+      conn.idleTimer = null;
+      this.sockets.delete(conn);
       if (this.connection === conn) {
         this.connection = null;
         this.deps.onStatus();
@@ -435,6 +462,7 @@ export class LinkServer {
       conn.device = record;
       conn.sealer = new Sealer(deriveSessionKey(conn.serverKey, frame.pubKey, record.pairSecret));
       conn.sealed = true;
+      this.adopt(conn);
       // Only a completed pairing burns the code: a dropped connection right
       // after the scan should not invalidate the QR the user is looking at.
       this.deps.pairing.consume(frame.code);
@@ -484,9 +512,14 @@ export class LinkServer {
       return;
     }
     try {
-      conn.sealer = new Sealer(deriveSessionKey(conn.serverKey, record.pubKey, record.pairSecret));
+      // The phone sends a fresh ephemeral key with every connect and signs it
+      // together with the nonce; that key — not the long-lived identity key —
+      // is the ECDH partner. Deriving from `record.pubKey` here made every
+      // reconnect after the first pairing undecryptable.
+      conn.sealer = new Sealer(deriveSessionKey(conn.serverKey, frame.pubKey, record.pairSecret));
       conn.sealed = true;
       conn.device = record;
+      this.adopt(conn);
       this.deps.store.touchDevice(record.id);
       this.authFailures = 0;
       this.raw(conn.ws, {
@@ -508,6 +541,28 @@ export class LinkServer {
       this.deps.log(`auth failed: ${(err as Error).message}`);
       this.raw(conn.ws, { t: 'auth.reject', reason: 'signature' });
     }
+  }
+
+  /**
+   * Make an authenticated socket the live link. Any other socket — a stale
+   * session or an abandoned race loser — is closed only now, so parallel
+   * connection attempts can never knock out the connection that works.
+   */
+  private adopt(conn: Connection): void {
+    const previous = this.connection;
+    this.connection = conn;
+    if (conn.idleTimer) clearTimeout(conn.idleTimer);
+    conn.idleTimer = null;
+    for (const other of this.sockets) {
+      if (other === conn) continue;
+      other.sealed = false;
+      try {
+        other.ws.close(4000, 'replaced by a new session');
+      } catch {
+        /* already closed */
+      }
+    }
+    if (previous && previous !== conn) this.deps.log('replaced an older socket with the new session');
   }
 
   private broadcastMacros(): void {

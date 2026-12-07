@@ -1,4 +1,4 @@
-import { fromBase64, toBase64 } from './native';
+import { fromBase64, toBase64 } from './b64';
 
 /**
  * Session crypto, browser/WebView side. Mirrors desktop/src/main/crypto.ts:

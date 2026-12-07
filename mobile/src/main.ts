@@ -8,7 +8,7 @@ import { PhoneRtc } from './lib/rtc';
 import { downloadToDevice, readSharedBlob, uploadBlob } from './lib/files';
 import { isAndroid, Native } from './lib/native';
 import { demoClipboard, demoCredentials, demoMacros, demoMedia, demoNotifications, demoSample, demoStatus } from './lib/demo';
-import { loadCredentials, loadSettings, saveCredentials, saveSettings, type AppSettings } from './lib/state';
+import { loadCredentials, loadSettings, saveCredentials, saveSettings, type AppSettings, type Credentials } from './lib/state';
 import { el, fmtBytes, haptic, icon, toast } from './ui';
 import { connectView } from './views/connect';
 import { homeView } from './views/home';
@@ -465,16 +465,41 @@ function seedDemo(mode: string): void {
 
 /* --------------------------------------------------------------------- boot */
 
+/** Never let a slow or wedged native bridge keep the UI off the screen. */
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return Promise.race([
+    promise.catch(() => fallback),
+    new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+  ]);
+}
+
 async function boot(): Promise<void> {
+  // Paint the shell before touching any plugin: a hanging keychain/bridge call
+  // used to leave `#app` empty, which looks exactly like a frozen app whose
+  // buttons do nothing.
+  app.append(header, screenHost, tabs);
+  renderHeader();
+  renderTabs();
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    // A frame request queued before backgrounding may never run; without this
+    // reset every later refresh() was skipped and the UI stayed stale.
+    refreshFrame = 0;
+    refresh();
+  });
+  window.addEventListener('unhandledrejection', (event) => {
+    console.warn('[openlink] unhandled rejection', (event as PromiseRejectionEvent).reason);
+  });
+
   // `?demo` renders the real UI with sample data in a desktop browser (design
   // review and screenshots only; stripped from release builds).
   const demoParams = import.meta.env.DEV ? new URLSearchParams(location.search) : null;
   const demoMode = demoParams?.has('demo') ? demoParams.get('demo') || 'home' : null;
-  state.settings = await loadSettings();
-  state.credentials = demoMode ? demoCredentials : await loadCredentials();
+  state.settings = await withTimeout(loadSettings(), 2_000, state.settings);
+  state.credentials = demoMode ? demoCredentials : await withTimeout<Credentials | null>(loadCredentials(), 4_000, null);
   link = new LinkClient(state.credentials);
   rtc = new PhoneRtc(link);
-  await link.initDeviceInfo();
+  await withTimeout(link.initDeviceInfo(), 2_000, undefined);
   applyTheme();
 
   link.on('state', (value) => {
@@ -509,17 +534,17 @@ async function boot(): Promise<void> {
     toast(error === 'auth.reject' ? t('pair.failed') : t('error.network'), 'err');
   });
 
-  app.append(header, screenHost, tabs);
-  renderHeader();
-  renderTabs();
-
-  if (demoMode) {
-    seedDemo(demoMode);
-  } else if (state.credentials) {
-    setScreen('home');
-    mount('home');
-    void link.connect();
-  } else {
+  try {
+    if (demoMode) {
+      seedDemo(demoMode);
+    } else if (state.credentials) {
+      setScreen('home');
+      void link.connect();
+    } else {
+      setScreen('connect');
+    }
+  } catch (err) {
+    console.error('[openlink] first screen failed', err);
     setScreen('connect');
   }
 

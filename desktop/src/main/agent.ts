@@ -29,6 +29,7 @@ export class WindowsAgent {
   private readonly pending = new Map<number, Pending>();
   private buffer = '';
   private starting = false;
+  private failedAt = 0;
 
   constructor(private readonly scriptPath: () => string) {}
 
@@ -43,6 +44,9 @@ export class WindowsAgent {
       if (this.ready) return;
     }
     if (process.platform !== 'win32') throw new Error('Windows input agent is only available on Windows');
+    // Telemetry asks for the volume every few seconds. Without this cooldown a
+    // broken agent script meant a new PowerShell process on every single tick.
+    if (!this.proc && Date.now() - this.failedAt < 10_000) throw new Error('agent unavailable');
     this.starting = true;
     try {
       const script = this.scriptPath();
@@ -53,7 +57,15 @@ export class WindowsAgent {
       );
       this.bind();
       const ok = await this.waitForReady(8_000);
-      if (!ok) throw new Error(`agent did not start (${path.basename(script)})`);
+      if (!ok) {
+        this.proc?.kill();
+        this.proc = null;
+        this.ready = false;
+        this.buffer = '';
+        this.failedAt = Date.now();
+        throw new Error(`agent did not start (${path.basename(script)})`);
+      }
+      this.failedAt = 0;
     } finally {
       this.starting = false;
     }

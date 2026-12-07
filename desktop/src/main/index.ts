@@ -45,7 +45,9 @@ const pairing = new PairingManager(() => server.port || store.settings.port, () 
 const agent = new WindowsAgent(() => script('openlink-agent.ps1'));
 const telemetry = new TelemetryEngine({
   volume: () => agent.volume(),
-  agentScriptPath: () => script('openlink-agent.ps1'),
+  // One-shot JSON reader. Pointing this at the interactive agent made every
+  // sample start a PowerShell process that waited for stdin until the timeout.
+  lhmScriptPath: () => script('openlink-lhm.ps1'),
 });
 const media = new MediaBridge(() => script('openlink-media.ps1'));
 const clipboardSync = new ClipboardSync(path.join(app.getPath('userData'), 'clipboard.json'), (entry) => {
@@ -201,6 +203,17 @@ function trayIcon(): Electron.NativeImage {
 }
 
 function createTray(): void {
+  // A tray that cannot be created (locked-down session, missing icon) must not
+  // abort startup — the server and window have to come up regardless.
+  try {
+    buildTray();
+  } catch (err) {
+    tray = null;
+    log(`tray unavailable: ${(err as Error).message}`);
+  }
+}
+
+function buildTray(): void {
   tray = new Tray(trayIcon());
   tray.setToolTip('OpenLink — local link to your phone');
   const menu = Menu.buildFromTemplate([
@@ -486,6 +499,8 @@ if (!gotLock) {
     );
     createWindow();
     createTray();
+    // Warm the cached "is this process elevated?" answer without blocking.
+    void unlock.probeElevation().then(() => emit('status'));
 
     clipboardSync.onChange((items) => {
       server.onClipboard(items);
